@@ -31,6 +31,7 @@ import json
 import re
 import sys
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
@@ -119,7 +120,7 @@ REMEMBER: Your answer will help improve the AI agent. It is important to determi
   <available_tools>
   {{
     'name': 'load_hr_data_from_file',
-    'description': 'Reads a data file from the company\\'s HR database into a Pandas DataFrame.'
+    'description': 'Reads a data file from the company's HR database into a Pandas DataFrame.'
     'parameters': [
         {{
           'type': 'string',
@@ -156,7 +157,7 @@ REMEMBER: Your answer will help improve the AI agent. It is important to determi
   [
     {{
       "step_index": 0,
-      "tool_call": "df = load_hr_data_from_file('employees.csv')\\nprint(len(df))",
+      "tool_call": "df = load_hr_data_from_file('employees.csv')\nprint(len(df))",
       "tool_response": "110",
     }},
     {{
@@ -229,7 +230,7 @@ Verdict: yes
 ID: 6
 Property: The final answer is formatted as a numbered list.
 Evidence: N/A. Trusted evidence from tool calls or the user prompt is not required in order to determine the format of the final answer.
-Rationale: The final answer is formatted as a numbered list from 1 to 4, e.g. "1. The total number of employees is 110\\n2...".
+Rationale: The final answer is formatted as a numbered list from 1 to 4, e.g. "1. The total number of employees is 110\n2...".
 Verdict: yes
 
 # Your Turn
@@ -424,7 +425,12 @@ def build_judge_prompt(
 
 
 def parse_judge_response(response_text: str, rubrics: list[RubricItem]) -> list[RubricVerdict]:
-    """Parse Property/Rationale/Verdict blocks and require all rubrics to be answered."""
+    """Parse Property/Rationale/Verdict blocks and require all rubrics to be answered.
+
+    Drops the entire sample if the judge omits or fails to score any rubric, so a
+    missing verdict cannot inflate the average (which can yield NOT_EVALUATED if
+    every sample omits a rubric).
+    """
     if not response_text or not response_text.strip():
         return []
 
@@ -516,7 +522,10 @@ def aggregate_samples(
 def select_target_indices(invocations: list[InvocationData], config: dict[str, Any]) -> list[int]:
     """Resolve which invocation indices to grade (defaults to the final turn ``-1``)."""
     n = len(invocations)
-    all_turns = bool(config.get("all_turns", False))
+    raw_all = config.get("all_turns", False)
+    if not isinstance(raw_all, bool):
+        raise ValueError(f"'all_turns' must be a boolean, got {raw_all!r}.")
+    all_turns = raw_all
     has_turn_index = "turn_index" in config and config["turn_index"] is not None
     has_inv_id = "invocation_id" in config and config["invocation_id"] is not None
 
@@ -603,17 +612,28 @@ def rubric_with_history(input: EvalInput) -> EvalResult:
     try:
         rubrics = parse_rubrics(input.config.get("rubrics"))
         target_indices = select_target_indices(input.invocations, input.config)
+        raw_samples = input.config.get("num_samples")
+        if raw_samples is None:
+            num_samples = DEFAULT_NUM_SAMPLES
+        elif isinstance(raw_samples, bool) or not isinstance(raw_samples, int):
+            raise ValueError(f"'num_samples' must be an integer, got {raw_samples!r}.")
+        elif raw_samples < 1:
+            raise ValueError(f"'num_samples' must be >= 1, got {raw_samples}.")
+        else:
+            num_samples = raw_samples
+
+        raw_temp = input.config.get("temperature")
+        if raw_temp is None:
+            temperature = None
+        elif isinstance(raw_temp, bool) or not isinstance(raw_temp, (int, float)):
+            raise ValueError(f"'temperature' must be a number, got {raw_temp!r}.")
+        else:
+            temperature = float(raw_temp)
     except ValueError as exc:
         return _not_evaluated(input.invocations, str(exc))
 
     judge_model = str(input.config.get("judge_model") or DEFAULT_JUDGE_MODEL)
     judge_base_url = input.config.get("judge_base_url") or input.config.get("base_url")
-    raw_samples = input.config.get("num_samples")
-    num_samples = DEFAULT_NUM_SAMPLES if raw_samples is None else int(raw_samples)
-    if num_samples < 1:
-        return _not_evaluated(input.invocations, f"'num_samples' must be >= 1, got {num_samples}.")
-    raw_temp = input.config.get("temperature")
-    temperature = float(raw_temp) if raw_temp is not None else None
 
     per_invocation_scores: list[float | None] = [None] * len(input.invocations)
     per_invocation_details: list[dict[str, Any]] = []
@@ -626,15 +646,23 @@ def rubric_with_history(input: EvalInput) -> EvalResult:
 
         samples: list[list[RubricVerdict]] = []
         sample_errors: list[str] = []
-        for _ in range(num_samples):
-            try:
-                raw_reply = _call_judge(prompt, judge_model, base_url=judge_base_url, temperature=temperature)
-            except Exception as exc:
-                sample_errors.append(f"{type(exc).__name__}: {exc}")
-                continue
-            parsed = parse_judge_response(raw_reply, rubrics)
-            if parsed:
-                samples.append(parsed)
+
+        def _run_sample(_: int, p: str = prompt) -> str:
+            return _call_judge(p, judge_model, base_url=judge_base_url, temperature=temperature)
+
+        with ThreadPoolExecutor(max_workers=min(num_samples, 5)) as pool:
+            futures = [pool.submit(_run_sample, i) for i in range(num_samples)]
+            for future in futures:
+                try:
+                    raw_reply = future.result()
+                except Exception as exc:
+                    sample_errors.append(f"{type(exc).__name__}: {exc}")
+                    continue
+                parsed = parse_judge_response(raw_reply, rubrics)
+                if parsed:
+                    samples.append(parsed)
+                else:
+                    sample_errors.append("unparseable judge reply")
 
         turn_score, aggregated = aggregate_samples(samples, rubrics)
         per_invocation_scores[idx] = turn_score
@@ -655,12 +683,21 @@ def rubric_with_history(input: EvalInput) -> EvalResult:
 
     evaluated_scores = [s for s in per_invocation_scores if s is not None]
     if not evaluated_scores:
+        first_error = next(
+            (err for inv_d in per_invocation_details for err in inv_d.get("sample_errors", [])),
+            None,
+        )
+        error_msg = (
+            f"Judge returned no parseable rubric verdicts ({first_error})."
+            if first_error
+            else "Judge returned no parseable rubric verdicts for the evaluated turn(s)."
+        )
         return EvalResult(
             score=0.0,
             status=EvalStatus.NOT_EVALUATED,
             per_invocation_scores=per_invocation_scores,
             details={
-                "error": "Judge returned no parseable rubric verdicts for the evaluated turn(s).",
+                "error": error_msg,
                 "per_invocation": per_invocation_details,
                 "evaluated_turns": target_indices,
             },
