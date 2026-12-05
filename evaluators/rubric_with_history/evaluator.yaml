@@ -1,0 +1,6 @@
+name: rubric_with_history
+description: Rubric-based final response quality evaluator that provides preceding conversation turns as context for a selected turn (or all turns) while excluding future turns.
+language: python
+entrypoint: rubric_with_history.py
+tags: [rubric, multi-turn, llm-judge, quality]
+author: sowndappan5
