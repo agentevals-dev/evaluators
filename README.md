@@ -146,9 +146,15 @@ evaluators/
     └── ...
 ```
 
-3. Open a PR against `main`
+3. Regenerate the index and commit it with your evaluator:
 
-CI will automatically validate your evaluator (manifest, syntax, and smoke run). Once merged, a separate workflow regenerates `index.yaml`, and your evaluator becomes available to everyone via `agentevals evaluator list`.
+```bash
+python scripts/build_index.py
+```
+
+4. Open a PR against `main`
+
+CI will automatically validate your evaluator (manifest, syntax, and smoke run) and check that `index.yaml` is up to date. Once merged, your evaluator becomes available to everyone via `agentevals evaluator list`.
 
 ## Supported languages
 

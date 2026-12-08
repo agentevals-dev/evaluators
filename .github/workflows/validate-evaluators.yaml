@@ -4,8 +4,11 @@ on:
   pull_request:
     paths:
       - "evaluators/**"
+      - "index.yaml"
+      - "scripts/build_index.py"
       - "scripts/validate_evaluator.py"
       - "scripts/test_input.json"
+      - ".github/workflows/validate-evaluators.yaml"
 
 jobs:
   validate:
@@ -30,3 +33,6 @@ jobs:
             exit 0
           fi
           python scripts/validate_evaluator.py $evaluator_dirs
+
+      - name: Check index.yaml is up to date
+        run: python scripts/build_index.py --check
