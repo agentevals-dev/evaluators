@@ -40,10 +40,7 @@ from agentevals_evaluator_sdk import EvalInput, EvalResult, EvalStatus, Invocati
 DEFAULT_JUDGE_MODEL = "gemini/gemini-2.5-flash"
 DEFAULT_NUM_SAMPLES = 5
 
-_ID_PATTERN = re.compile(r"(?m)^\s*ID:\s*(.*)$")
-_PROPERTY_PATTERN = re.compile(r"(?m)^\s*Property:\s*(.*)$")
-_RATIONALE_PATTERN = re.compile(r"(?<=Rationale: )(.*)")
-_VERDICT_PATTERN = re.compile(r"(?<=Verdict: )(.*)")
+_FIELD_PATTERN = re.compile(r"(?m)^[ \t]*(ID|Property|Evidence|Rationale|Verdict):")
 
 _SMART_CHARS = str.maketrans(
     {
@@ -434,53 +431,48 @@ def parse_judge_response(response_text: str, rubrics: list[RubricItem]) -> list[
     if not response_text or not response_text.strip():
         return []
 
-    property_matches = list(_PROPERTY_PATTERN.finditer(response_text))
-    id_matches = list(_ID_PATTERN.finditer(response_text))
-    rationales = _RATIONALE_PATTERN.findall(response_text)
-    verdicts = _VERDICT_PATTERN.findall(response_text)
-
-    if not (len(property_matches) == len(rationales) == len(verdicts)) or not property_matches:
-        return []
-
-    scores: list[float | None] = []
-    for verdict in verdicts:
-        low = verdict.lower()
-        if "yes" in low:
-            scores.append(1.0)
-        elif "no" in low:
-            scores.append(0.0)
-        else:
-            scores.append(None)
-
+    # Keep continuation lines in the field they belong to. Labels inside prose
+    # (e.g. 'The agent wrote "Verdict: yes"') do not start a new field.
+    fields = _FIELD_PATTERN.split(response_text)
     by_id = {r.rubric_id: r for r in rubrics}
-    by_norm_text = {_normalize_text(r.text): r for r in rubrics}
-    parsed: list[RubricVerdict] = []
+    by_text: dict[str, RubricItem | None] = {}
+    for item in rubrics:
+        key = _normalize_text(item.text)
+        by_text[key] = item if key not in by_text else None
 
-    for i, (prop_match, rationale, score) in enumerate(zip(property_matches, rationales, scores, strict=True)):
-        prev_start = property_matches[i - 1].start() if i > 0 else -1
-        matched_id = None
-        for id_match in id_matches:
-            if prev_start < id_match.start() < prop_match.start():
-                matched_id = id_match.group(1).strip() or None
+    parsed: dict[str, RubricVerdict] = {}
+    seen_ids: set[str] = set()
+    block: dict[str, str] = {}
+    for field, raw in zip(fields[1::2], fields[2::2], strict=True):
+        value = raw.strip()
+        if field in block or (not value and field != "Evidence"):
+            return []
+        if field == "ID":
+            if block or value in seen_ids:
+                return []
+            seen_ids.add(value)
+        elif field == "Evidence":
+            if "Property" not in block or "Rationale" in block:
+                return []
+        elif field == "Rationale" and "Property" not in block:
+            return []
 
-        rubric = by_id.get(matched_id) if matched_id else None
-        if rubric is None:
-            rubric = by_norm_text.get(_normalize_text(prop_match.group(1).strip()))
-        if rubric is None:
+        block[field] = value
+        if field != "Verdict":
             continue
+        if "Rationale" not in block or value.lower() not in ("yes", "no"):
+            return []
 
-        parsed.append(
-            RubricVerdict(
-                rubric_id=rubric.rubric_id,
-                score=score,
-                rationale=rationale.strip() or None,
-            )
-        )
+        rubric = by_id.get(block.get("ID", "")) or by_text.get(_normalize_text(block["Property"]))
+        if rubric is None or rubric.rubric_id in parsed:
+            return []
+        score = 1.0 if value.lower() == "yes" else 0.0
+        parsed[rubric.rubric_id] = RubricVerdict(rubric.rubric_id, score, block["Rationale"])
+        block.clear()
 
-    answered_ids = {v.rubric_id for v in parsed if v.score is not None}
-    if any(r.rubric_id not in answered_ids for r in rubrics):
+    if block or len(parsed) != len(rubrics):
         return []
-    return parsed
+    return list(parsed.values())
 
 
 def aggregate_samples(
