@@ -40,7 +40,15 @@ from agentevals_evaluator_sdk import EvalInput, EvalResult, EvalStatus, Invocati
 DEFAULT_JUDGE_MODEL = "gemini/gemini-2.5-flash"
 DEFAULT_NUM_SAMPLES = 5
 
-_FIELD_PATTERN = re.compile(r"(?m)^[ \t]*(ID|Property|Evidence|Rationale|Verdict):")
+_ID_PATTERN = re.compile(r"(?m)^\s*ID:\s*(.*)$")
+_PROPERTY_PATTERN = re.compile(r"(?m)^\s*Property:\s*(.*)$")
+_LABEL_START = r"^[ \t]*(?:[-*+][ \t]+)?"
+_RATIONALE_PATTERN = re.compile(
+    rf"(?ms){_LABEL_START}Rationale:(.*?)(?={_LABEL_START}(?:ID|Property|Evidence|Rationale|Verdict):|\Z)"
+)
+_VERDICT_PATTERN = re.compile(rf"(?m){_LABEL_START}Verdict:[ \t]*(.*)$")
+# Match ADK's first verdict token, ignoring decoration and rejecting echoed placeholders.
+_VERDICT_TOKEN_PATTERN = re.compile(r"^[\s*_`'\"\[(]*(yes|no)(?![^\W_])(?!\s*[|/])")
 
 _SMART_CHARS = str.maketrans(
     {
@@ -431,48 +439,54 @@ def parse_judge_response(response_text: str, rubrics: list[RubricItem]) -> list[
     if not response_text or not response_text.strip():
         return []
 
-    # Keep continuation lines in the field they belong to. Labels inside prose
-    # (e.g. 'The agent wrote "Verdict: yes"') do not start a new field.
-    fields = _FIELD_PATTERN.split(response_text)
-    by_id = {r.rubric_id: r for r in rubrics}
-    by_text: dict[str, RubricItem | None] = {}
-    for item in rubrics:
-        key = _normalize_text(item.text)
-        by_text[key] = item if key not in by_text else None
+    property_matches = list(_PROPERTY_PATTERN.finditer(response_text))
+    id_matches = list(_ID_PATTERN.finditer(response_text))
+    rationales = list(_RATIONALE_PATTERN.finditer(response_text))
+    verdicts = list(_VERDICT_PATTERN.finditer(response_text))
 
-    parsed: dict[str, RubricVerdict] = {}
-    seen_ids: set[str] = set()
-    block: dict[str, str] = {}
-    for field, raw in zip(fields[1::2], fields[2::2], strict=True):
-        value = raw.strip()
-        if field in block or (not value and field != "Evidence"):
-            return []
-        if field == "ID":
-            if block or value in seen_ids:
-                return []
-            seen_ids.add(value)
-        elif field == "Evidence":
-            if "Property" not in block or "Rationale" in block:
-                return []
-        elif field == "Rationale" and "Property" not in block:
-            return []
-
-        block[field] = value
-        if field != "Verdict":
-            continue
-        if "Rationale" not in block or value.lower() not in ("yes", "no"):
-            return []
-
-        rubric = by_id.get(block.get("ID", "")) or by_text.get(_normalize_text(block["Property"]))
-        if rubric is None or rubric.rubric_id in parsed:
-            return []
-        score = 1.0 if value.lower() == "yes" else 0.0
-        parsed[rubric.rubric_id] = RubricVerdict(rubric.rubric_id, score, block["Rationale"])
-        block.clear()
-
-    if block or len(parsed) != len(rubrics):
+    if not (len(property_matches) == len(rationales) == len(verdicts)) or not property_matches:
         return []
-    return list(parsed.values())
+
+    by_id = {r.rubric_id: r for r in rubrics}
+    by_norm_text = {_normalize_text(r.text): r for r in rubrics}
+    parsed: list[RubricVerdict] = []
+
+    for i, (prop_match, rationale, verdict) in enumerate(
+        zip(property_matches, rationales, verdicts, strict=True)
+    ):
+        # Keep the rationale and its following verdict within the same property.
+        prev_end = verdicts[i - 1].end() if i else 0
+        if not prev_end <= prop_match.start() < rationale.start() or rationale.end() != verdict.start():
+            return []
+        prev_start = property_matches[i - 1].start() if i > 0 else -1
+        matched_id = None
+        for id_match in id_matches:
+            if prev_start < id_match.start() < prop_match.start():
+                matched_id = id_match.group(1).strip() or None
+
+        rubric = by_id.get(matched_id) if matched_id else None
+        if rubric is None:
+            rubric = by_norm_text.get(_normalize_text(prop_match.group(1).strip()))
+        if rubric is None:
+            continue
+
+        explanation = rationale.group(1).strip()
+        if not explanation:
+            return []
+        token = _VERDICT_TOKEN_PATTERN.match(_normalize_text(verdict.group(1)))
+        score = None if token is None else float(token.group(1) == "yes")
+        parsed.append(
+            RubricVerdict(
+                rubric_id=rubric.rubric_id,
+                score=score,
+                rationale=explanation,
+            )
+        )
+
+    answered_ids = {v.rubric_id for v in parsed if v.score is not None}
+    if any(r.rubric_id not in answered_ids for r in rubrics):
+        return []
+    return parsed
 
 
 def aggregate_samples(

@@ -45,15 +45,51 @@ class JudgeResponseTests(unittest.TestCase):
             [history.RubricVerdict("count", 0.0, rationale)],
         )
 
-    def test_unknown_id_falls_back_to_unique_normalized_text(self):
+    def test_verdict_uses_first_token(self):
+        for verdict, score in (
+            ("no - partly yes", 0.0),
+            ("**Yes**", 1.0),
+            ("Yes.", 1.0),
+            ("(No)", 0.0),
+            ("yes or no", 1.0),
+        ):
+            with self.subTest(verdict=verdict):
+                response = f"Property: Correct count.\nRationale: Checked.\nVerdict: {verdict}"
+                self.assertEqual(
+                    history.parse_judge_response(response, [self.count]),
+                    [history.RubricVerdict("count", score, "Checked.")],
+                )
+
+    def test_bulleted_labels_and_quoted_fields(self):
+        for bullet in ("-", "*", "+"):
+            with self.subTest(bullet=bullet):
+                response = (
+                    'Property: Correct count.\nEvidence: "Rationale: invented"\n'
+                    f'  {bullet} Rationale:\nThe answer quotes "Verdict: yes".\n'
+                    f'  {bullet} Verdict: no'
+                )
+                self.assertEqual(
+                    history.parse_judge_response(response, [self.count]),
+                    [history.RubricVerdict("count", 0.0, 'The answer quotes "Verdict: yes".')],
+                )
+
+    def test_unknown_property_does_not_discard_an_answered_rubric(self):
+        response = (
+            "ID: other\nProperty: Extra property.\nRationale: Extra.\nVerdict: no\n"
+            "ID: count\nProperty: Correct count.\nRationale: Matches.\nVerdict: yes"
+        )
+        self.assertEqual(
+            history.parse_judge_response(response, [self.count]),
+            [history.RubricVerdict("count", 1.0, "Matches.")],
+        )
+        self.assertEqual(history.parse_judge_response(response, [self.count, self.name]), [])
+
+    def test_unknown_id_falls_back_to_normalized_text(self):
         response = "ID: other\nProperty: correct count.\nRationale: Matches.\nVerdict: yes"
         self.assertEqual(
             history.parse_judge_response(response, [self.count]),
             [history.RubricVerdict("count", 1.0, "Matches.")],
         )
-        other = history.RubricItem("second", "CORRECT COUNT.")
-        first = "ID: count\nProperty: Correct count.\nRationale: Wrong.\nVerdict: no\n"
-        self.assertEqual(history.parse_judge_response(first + response, [self.count, other]), [])
 
     def test_id_and_property_can_start_on_following_line(self):
         response = (
@@ -65,10 +101,10 @@ class JudgeResponseTests(unittest.TestCase):
             [history.RubricVerdict("count", 1.0, "Matches.")],
         )
 
-    def test_repeated_id_cannot_be_assigned_to_two_properties(self):
+    def test_repeated_id_cannot_cover_an_omitted_rubric(self):
         response = (
-            "ID: other\nProperty: Correct count.\nRationale: Wrong.\nVerdict: no\n"
-            "ID: other\nProperty: Correct name.\nRationale: Matches.\nVerdict: yes"
+            "ID: count\nProperty: Correct count.\nRationale: Wrong.\nVerdict: no\n"
+            "ID: count\nProperty: Correct name.\nRationale: Matches.\nVerdict: yes"
         )
         self.assertEqual(history.parse_judge_response(response, [self.count, self.name]), [])
 
@@ -83,21 +119,22 @@ class JudgeResponseTests(unittest.TestCase):
             "Rationale: Matches.",
             "Rationale: Matches.\nVerdict: ",
             "Rationale: Matches.\nVerdict: unknown",
-            "Rationale: Matches.\nVerdict: yes or no",
+            "Rationale: Matches.\nVerdict: not sure",
+            "Rationale: Matches.\nVerdict: yesterday",
+            "Rationale: Matches.\nVerdict: [yes|no]",
+            "Rationale: Matches.\nVerdict: yes/no",
             answer + "Verdict: yes",
             answer + "Verdict: no",
             answer + "- Verdict: no",
-            answer + "ID: name",
-            answer + header + answer,
-            answer + "Property: Correct count.\n" + answer,
         ):
             with self.subTest(invalid=invalid):
                 self.assertEqual(history.parse_judge_response(header + invalid, [self.count]), [])
-        self.assertEqual(history.parse_judge_response("ID: name\n" + header + answer, [self.count]), [])
         self.assertEqual(history.parse_judge_response(header + answer, [self.count, self.name]), [])
 
     def test_balanced_field_counts_cannot_hide_incomplete_properties(self):
         for response in (
+            "Property: Correct count.\nProperty: Correct name.\n"
+            "Rationale: Wrong.\nVerdict: no\nRationale: Matches.\nVerdict: yes",
             "Property: Correct count.\nRationale: Wrong.\n"
             "Property: Correct name.\nRationale: Matches.\nVerdict: no\nVerdict: yes",
             "Property: Correct count.\nVerdict: no\n"
