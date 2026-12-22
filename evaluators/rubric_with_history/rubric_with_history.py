@@ -42,8 +42,13 @@ DEFAULT_NUM_SAMPLES = 5
 
 _ID_PATTERN = re.compile(r"(?m)^\s*ID:\s*(.*)$")
 _PROPERTY_PATTERN = re.compile(r"(?m)^\s*Property:\s*(.*)$")
-_RATIONALE_PATTERN = re.compile(r"(?<=Rationale: )(.*)")
-_VERDICT_PATTERN = re.compile(r"(?<=Verdict: )(.*)")
+_LABEL_START = r"^[ \t]*(?:[-*+][ \t]+)?"
+_RATIONALE_PATTERN = re.compile(
+    rf"(?ms){_LABEL_START}Rationale:(.*?)(?={_LABEL_START}(?:ID|Property|Evidence|Rationale|Verdict):|\Z)"
+)
+_VERDICT_PATTERN = re.compile(rf"(?m){_LABEL_START}Verdict:[ \t]*(.*)$")
+# Match ADK's first verdict token, ignoring decoration and rejecting echoed placeholders.
+_VERDICT_TOKEN_PATTERN = re.compile(r"^[\s*_`'\"\[(]*(yes|no)(?![^\W_])(?!\s*[|/])")
 
 _SMART_CHARS = str.maketrans(
     {
@@ -436,27 +441,23 @@ def parse_judge_response(response_text: str, rubrics: list[RubricItem]) -> list[
 
     property_matches = list(_PROPERTY_PATTERN.finditer(response_text))
     id_matches = list(_ID_PATTERN.finditer(response_text))
-    rationales = _RATIONALE_PATTERN.findall(response_text)
-    verdicts = _VERDICT_PATTERN.findall(response_text)
+    rationales = list(_RATIONALE_PATTERN.finditer(response_text))
+    verdicts = list(_VERDICT_PATTERN.finditer(response_text))
 
     if not (len(property_matches) == len(rationales) == len(verdicts)) or not property_matches:
         return []
-
-    scores: list[float | None] = []
-    for verdict in verdicts:
-        low = verdict.lower()
-        if "yes" in low:
-            scores.append(1.0)
-        elif "no" in low:
-            scores.append(0.0)
-        else:
-            scores.append(None)
 
     by_id = {r.rubric_id: r for r in rubrics}
     by_norm_text = {_normalize_text(r.text): r for r in rubrics}
     parsed: list[RubricVerdict] = []
 
-    for i, (prop_match, rationale, score) in enumerate(zip(property_matches, rationales, scores, strict=True)):
+    for i, (prop_match, rationale, verdict) in enumerate(
+        zip(property_matches, rationales, verdicts, strict=True)
+    ):
+        # Keep the rationale and its following verdict within the same property.
+        prev_end = verdicts[i - 1].end() if i else 0
+        if not prev_end <= prop_match.start() < rationale.start() or rationale.end() != verdict.start():
+            return []
         prev_start = property_matches[i - 1].start() if i > 0 else -1
         matched_id = None
         for id_match in id_matches:
@@ -469,11 +470,16 @@ def parse_judge_response(response_text: str, rubrics: list[RubricItem]) -> list[
         if rubric is None:
             continue
 
+        explanation = rationale.group(1).strip()
+        if not explanation:
+            return []
+        token = _VERDICT_TOKEN_PATTERN.match(_normalize_text(verdict.group(1)))
+        score = None if token is None else float(token.group(1) == "yes")
         parsed.append(
             RubricVerdict(
                 rubric_id=rubric.rubric_id,
                 score=score,
-                rationale=rationale.strip() or None,
+                rationale=explanation,
             )
         )
 
