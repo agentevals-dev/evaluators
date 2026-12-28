@@ -433,9 +433,8 @@ def build_judge_prompt(
 def parse_judge_response(response_text: str, rubrics: list[RubricItem]) -> list[RubricVerdict]:
     """Parse Property/Rationale/Verdict blocks and require all rubrics to be answered.
 
-    Drops the entire sample if the judge omits or fails to score any rubric, so a
-    missing verdict cannot inflate the average (which can yield NOT_EVALUATED if
-    every sample omits a rubric).
+    Keep the first rationale for repeated votes on the same rubric. Drop the
+    entire sample if a requested rubric has missing, invalid or conflicting votes.
     """
     if not response_text or not response_text.strip():
         return []
@@ -450,7 +449,7 @@ def parse_judge_response(response_text: str, rubrics: list[RubricItem]) -> list[
 
     by_id = {r.rubric_id: r for r in rubrics}
     by_norm_text = {_normalize_text(r.text): r for r in rubrics}
-    parsed: list[RubricVerdict] = []
+    parsed: dict[str, RubricVerdict] = {}
 
     for i, (prop_match, rationale, verdict) in enumerate(
         zip(property_matches, rationales, verdicts, strict=True)
@@ -475,19 +474,18 @@ def parse_judge_response(response_text: str, rubrics: list[RubricItem]) -> list[
         if not explanation:
             return []
         token = _VERDICT_TOKEN_PATTERN.match(_normalize_text(verdict.group(1)))
-        score = None if token is None else float(token.group(1) == "yes")
-        parsed.append(
-            RubricVerdict(
-                rubric_id=rubric.rubric_id,
-                score=score,
-                rationale=explanation,
-            )
+        if token is None:
+            return []
+        score = float(token.group(1) == "yes")
+        first = parsed.setdefault(
+            rubric.rubric_id, RubricVerdict(rubric.rubric_id, score, explanation)
         )
+        if first.score != score:
+            return []
 
-    answered_ids = {v.rubric_id for v in parsed if v.score is not None}
-    if any(r.rubric_id not in answered_ids for r in rubrics):
+    if len(parsed) != len(rubrics):
         return []
-    return parsed
+    return list(parsed.values())
 
 
 def aggregate_samples(
