@@ -44,7 +44,8 @@ _ID_PATTERN = re.compile(r"(?m)^\s*ID:\s*(.*)$")
 _PROPERTY_PATTERN = re.compile(r"(?m)^\s*Property:\s*(.*)$")
 _LABEL_START = r"^[ \t]*(?:[-*+][ \t]+)?"
 _RATIONALE_PATTERN = re.compile(
-    rf"(?ms){_LABEL_START}Rationale:(.*?)(?={_LABEL_START}(?:ID|Property|Evidence|Rationale|Verdict):|\Z)"
+    rf"(?ms){_LABEL_START}Rationale:(.*?)"
+    rf"(?=^[ \t]*(?:ID|Property|Evidence):|{_LABEL_START}(?:Rationale|Verdict):|\Z)"
 )
 _VERDICT_PATTERN = re.compile(rf"(?m){_LABEL_START}Verdict:[ \t]*(.*)$")
 # Match ADK's first verdict token, ignoring decoration and rejecting echoed placeholders.

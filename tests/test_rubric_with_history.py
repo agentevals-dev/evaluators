@@ -73,6 +73,14 @@ class JudgeResponseTests(unittest.TestCase):
                     [history.RubricVerdict("count", 0.0, 'The answer quotes "Verdict: yes".')],
                 )
 
+    def test_bulleted_fields_stay_in_the_rationale(self):
+        rationale = "Checked the record:\n- ID: 123\n- Property: count\n- Evidence: 12"
+        response = f"Property: Correct count.\nRationale: {rationale}\n- Verdict: yes"
+        self.assertEqual(
+            history.parse_judge_response(response, [self.count]),
+            [history.RubricVerdict("count", 1.0, rationale)],
+        )
+
     def test_unknown_property_does_not_discard_an_answered_rubric(self):
         response = (
             "ID: other\nProperty: Extra property.\nRationale: Extra.\nVerdict: no\n"
