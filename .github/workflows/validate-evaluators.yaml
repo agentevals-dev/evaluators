@@ -8,7 +8,11 @@ on:
       - "scripts/build_index.py"
       - "scripts/validate_evaluator.py"
       - "scripts/test_input.json"
+      - "tests/**"
       - ".github/workflows/validate-evaluators.yaml"
+
+permissions:
+  contents: read
 
 jobs:
   validate:
@@ -36,3 +40,21 @@ jobs:
 
       - name: Check index.yaml is up to date
         run: python scripts/build_index.py --check
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Tests stub the judge/model calls, so evaluator requirements (e.g. torch, litellm) are not installed.
+      - name: Install dependencies
+        run: pip install agentevals-evaluator-sdk
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
