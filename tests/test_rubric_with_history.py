@@ -81,9 +81,10 @@ class JudgeResponseTests(unittest.TestCase):
             [history.RubricVerdict("count", 1.0, rationale)],
         )
 
-    def test_unknown_property_does_not_discard_an_answered_rubric(self):
+    def test_repeated_unknown_property_does_not_discard_an_answered_rubric(self):
         response = (
             "ID: other\nProperty: Extra property.\nRationale: Extra.\nVerdict: no\n"
+            "ID: other\nProperty: Extra property.\nRationale: Changed.\nVerdict: yes\n"
             "ID: count\nProperty: Correct count.\nRationale: Matches.\nVerdict: yes"
         )
         self.assertEqual(
@@ -120,7 +121,8 @@ class JudgeResponseTests(unittest.TestCase):
         response = (
             "ID: count\nProperty: Reworded.\nRationale: First.\nVerdict: Yes.\n"
             "Property: Correct name.\nRationale: Matches.\nVerdict: no\n"
-            "Property: **CORRECT   COUNT.**\nRationale: Later.\nVerdict: **yes**"
+            "ID: other\nProperty: **CORRECT   COUNT.**\nRationale: Later.\nVerdict: **yes**\n"
+            "ID: \nProperty: Correct count.\nRationale: Again.\nVerdict: yes"
         )
         self.assertEqual(
             history.parse_judge_response(response, [self.count, self.name]),
@@ -133,7 +135,11 @@ class JudgeResponseTests(unittest.TestCase):
     def test_repeated_block_cannot_change_majority_or_break_a_tie(self):
         block = "Property: Correct count.\nRationale: Checked.\nVerdict: {}\n"
         yes, no = block.format("yes"), block.format("no")
-        for replies, expected in (([yes, yes, yes, no, no + no], 1.0), ([yes + yes, no], 0.0)):
+        for replies, expected in (
+            ([yes, yes, yes, no, no * 2], 1.0),
+            ([yes * 3, no, no], 0.0),
+            ([yes * 2, no], 0.0),
+        ):
             with self.subTest(samples=len(replies)):
                 samples = [history.parse_judge_response(r, [self.count]) for r in replies]
                 self.assertTrue(all(len(sample) == 1 for sample in samples))
@@ -142,7 +148,11 @@ class JudgeResponseTests(unittest.TestCase):
     def test_conflicting_or_invalid_repeat_rejects_entire_sample(self):
         block = "ID: count\nProperty: Correct count.\nRationale: Checked.\nVerdict: {}\n"
         other = "Property: Correct name.\nRationale: Matches.\nVerdict: yes"
-        for first, second in (("yes", "no"), ("no", "yes"), ("unknown", "no"), ("no", "unknown")):
+        for first, second in (
+            ("yes", "no"), ("no", "yes"),
+            ("yes", "unknown"), ("unknown", "yes"),
+            ("no", "unknown"), ("unknown", "no"),
+        ):
             with self.subTest(first=first, second=second):
                 response = block.format(first) + block.format(second) + other
                 self.assertEqual(history.parse_judge_response(response, [self.count, self.name]), [])
@@ -153,7 +163,7 @@ class JudgeResponseTests(unittest.TestCase):
         yes = count.format("yes") + name.format("yes")
         no = count.format("no") + name.format("no")
         conflict = yes + "ID: other\nProperty: **CORRECT COUNT.**\nRationale: Again.\nVerdict: no"
-        for replies, expected in (([conflict], None), ([conflict, yes, no], 0.0)):
+        for replies, expected in (([conflict], None), ([conflict, yes], 1.0), ([conflict, yes, no], 0.0)):
             with self.subTest(samples=len(replies)):
                 data = EvalInput(
                     metric_name="rubric_with_history",
@@ -165,7 +175,7 @@ class JudgeResponseTests(unittest.TestCase):
                 self.assertEqual(result.per_invocation_scores, [expected])
                 if expected is None:
                     self.assertEqual(result.status, EvalStatus.NOT_EVALUATED)
-                self.assertEqual(len(result.details["per_invocation"][0]["sample_errors"]), 1)
+                self.assertEqual(result.details["per_invocation"][0]["sample_errors"], ["unparseable judge reply"])
 
     def test_incomplete_or_ambiguous_blocks_invalidate_the_sample(self):
         header = "ID: count\nProperty: Correct count.\n"
